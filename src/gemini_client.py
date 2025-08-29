@@ -1,7 +1,10 @@
 import os
 import json
+import re
 from dotenv import load_dotenv
+from typing import Dict, Any, List, Optional
 import google.generativeai as genai
+
 
 load_dotenv()
 
