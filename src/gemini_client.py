@@ -27,7 +27,8 @@ Analyze the SQL query and return JSON with these fields:
   "index_recommendations": ["array of CREATE INDEX suggestions"],
   "assumptions": ["explicit assumptions made due to missing schema/stats"],
   "confidence": "low|medium|high",
-  "notes": "caveats, validation steps, or how to confirm improvements"
+  "notes": "caveats, validation steps, or how to confirm improvements",
+  "execution_plan": "optional - summary of EXPLAIN output if available"
 }
 
 **Strict Rules:**
@@ -47,20 +48,84 @@ MODEL = genai.GenerativeModel("gemini-1.5-flash", system_instruction=SYSTEM_PROM
 
 def clean_json(raw: str) -> str:
     """Cleans Gemini's response to extract valid JSON."""
+    # Remove triple-backtick wrappers
     cleaned = raw.strip()
     if cleaned.startswith("```"):
         cleaned = cleaned.strip("`")
+    # Remove leading "json" or "JSON" tokens
     if cleaned.lower().startswith("json"):
         cleaned = cleaned[4:].strip()
     return cleaned
 
-def get_optimized_query(query: str) -> dict:
-    """Send SQL query to Gemini API and return structured JSON."""
+def extract_table_names_from_query(query: str) -> List[str]:
+    """
+    Very simple extractor for table names appearing after FROM or JOIN.
+    Not perfect, but works for most straightforward queries.
+    """
+    q = query
+    # remove subqueries inside parentheses to reduce false matches
+    q = re.sub(r"\([^\)]*\)", " ", q)
+    tokens = re.findall(r"(?:from|join)\s+([`\"\[]?)([A-Za-z0-9_\.]+)\1", q, flags=re.IGNORECASE)
+    tables = []
+    for t in tokens:
+        name = t[1]
+        # if it's schema.table, take last part
+        if "." in name:
+            name = name.split(".")[-1]
+        tables.append(name)
+    # dedupe preserving order
+    seen = set()
+    result = []
+    for t in tables:
+        if t not in seen:
+            seen.add(t)
+            result.append(t)
+    return result
+
+def build_prompt_payload(query: str, schema_excerpt: Optional[str], explain_json: Optional[Dict[str, Any]]) -> str:
+    """
+    Build the user prompt (string) that includes query, schema excerpt and explain JSON if available.
+    """
+    parts = ["Analyze the following SQL query and return only valid JSON following the schema defined by the system instruction.\n"]
+    parts.append("SQL Query:\n")
+    parts.append(query.strip() + "\n\n")
+    if schema_excerpt:
+        parts.append("Schema excerpt (relevant CREATE TABLE statements):\n")
+        parts.append(schema_excerpt.strip() + "\n\n")
+    else:
+        parts.append("Schema excerpt: (none provided)\n\n")
+
+    if explain_json:
+        parts.append("EXPLAIN (FORMAT=JSON) output:\n")
+        # keep it compact but valid JSON string
+        parts.append(json.dumps(explain_json, ensure_ascii=False) + "\n\n")
+    else:
+        parts.append("EXPLAIN: (not available)\n\n")
+
+    parts.append("Remember: be conservative; do not remove required columns; recommend indexes rather than apply them. If you cannot safely rewrite the query, return the original query verbatim and set confidence appropriately.\n")
+    return "\n".join(parts)
+
+
+def query_gemini_and_parse(prompt_text: str) -> Dict[str, Any]:
+    """
+    Call Gemini and parse the returned JSON. Returns dict or error dict.
+    """
     try:
-        response = MODEL.generate_content(query)
-        json_string = clean_json(response.text or "")
-        return json.loads(json_string)
-    except json.JSONDecodeError as e:
-        return {"error": "Failed to parse JSON", "raw_response": response.text, "details": str(e)}
+        resp = MODEL.generate_content(prompt_text)
+        raw = resp.text or ""
+        cleaned = clean_json(raw)
+        # Try to locate the first JSON object in the cleaned text
+        # If the model returned extra text, attempt to extract {...}
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            json_str = cleaned[start:end+1]
+        else:
+            json_str = cleaned
+
+        payload = json.loads(json_str)
+        return payload
+    except json.JSONDecodeError as jde:
+        return {"error": "Failed to parse JSON from AI response", "raw": raw, "details": str(jde)}
     except Exception as e:
-        return {"error": f"Unexpected error: {e}"}
+        return {"error": f"AI request failed: {e}"}
